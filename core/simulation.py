@@ -59,6 +59,11 @@ class SimResult:
     loss_shares: dict[str, float] = field(default_factory=dict)
 
     bid_estimates: list[BidEstimate] = field(default_factory=list)
+    # Per simulated tender, at the recommended markup (for the Monte Carlo charts)
+    decisive_bid: np.ndarray | None = None   # the competitor bid we had to beat (lowest, or second lowest)
+    best_bid: float = 0.0                    # our bid at the recommended markup
+    best_profit: np.ndarray | None = None    # our profit in each run (bid − true cost)
+    best_wins: np.ndarray | None = None      # True where we won that run
 
     @property
     def best_markup(self) -> float:
@@ -185,8 +190,18 @@ def simulate(inp: SimInput, markups: np.ndarray | None = None) -> SimResult:
         name = inp.bidders[j][0] if j < len(inp.bidders) else f"Generic bidder {j - len(inp.bidders) + 1}"
         bounds = tuple(np.percentile(submitted, [10, 50, 90])) if submitted.size else None
         estimates.append(BidEstimate(name, submitted.size, bounds))
+    # Keep the per-run numbers at the recommended markup, so the app can show the simulated tenders
+    best_bid = max(c * (1 + markups[best]) + inp.priced_in_eur, 1e-9)
+    if inp.award_rule == "second_lowest":
+        best_wins = (lowest < best_bid) & (best_bid <= second)
+        decisive = second
+    else:
+        best_wins = best_bid < lowest
+        decisive = lowest
     return SimResult(markups, np.array(win_p), exp_profit, np.array(prof_win), np.array(loss_win),
-                     np.array(near), np.array(clear), best, shares, estimates)
+                     np.array(near), np.array(clear), best, shares, estimates,
+                     decisive_bid=decisive, best_bid=float(best_bid),
+                     best_profit=best_bid - true_cost, best_wins=best_wins)
 
 
 if __name__ == "__main__":
