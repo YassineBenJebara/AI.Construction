@@ -36,21 +36,39 @@ PROMPT_REVIEW = """Preliminary notes of this LV (excerpt):
 Items:
 {items}
 
-Return ONLY items that have at least one issue. JSON format:
+Return ONLY items that have at least one issue. For each issue, also suggest what the contractor should do:
+- "ask": the gap is obvious, or the price cannot be set without the client's answer (Bieterfrage).
+  Obvious gaps must be asked, otherwise the contractor can lose the right to claim extra payment later.
+- "price_in": the uncertainty is small or predictable; the contractor covers it with a markup on the item.
+- "document": it depends on something that has not happened yet (site conditions, dates, other trades);
+  the contractor records an assumption in his calculation.
+If unsure, use "ask".
+
+JSON format:
 {{"items": [{{
   "oz": "<oz exactly as given>",
   "issues": [{{
      "type": "vague" | "contradiction" | "missing_info",
      "explanation": "<one short English sentence: what is unclear and why it matters for the price>",
-     "question_de": "<ready-to-send German question to the client (Bieterfrage), citing the OZ>"
+     "suggested_tag": "ask" | "price_in" | "document",
+     "question_de": "<if ask: ready-to-send German question to the client, citing the OZ; else empty>",
+     "assumption_de": "<if document: German assumption for the calculation, e.g. 'Preis gilt unter der Annahme: kein Grundwasser bis Baugrubensohle'; else empty>",
+     "markup_reason": "<if price_in: one short English sentence what the markup covers; else empty>"
   }}]
 }}]}}
 Most items have no issue: return {{"items": []}} if none do."""
 
 SYSTEM_MISSING = """You are an experienced German construction estimator (Kalkulator) at a contractor.
-You check whether an LV for one trade is complete. Be conservative: only list work that is really
-needed for this trade, is clearly missing, and is not plausibly covered by another item or by one of
-the project's other LVs (trades). Text like [PERSON_012] is anonymisation. Answer with JSON only."""
+You check whether an LV for one trade is complete. Be conservative.
+Rules:
+- Only list work that is a mandatory companion of an item that IS in this LV
+  (example: formwork for cast concrete, backfill for excavation) and that no item in the project covers.
+- Never infer work from a different building element. Example: perimeter insulation (Perimeterdämmung)
+  below ground does NOT mean render (Putz) is missing; render belongs to façade or interior finishing.
+- Every finding must name the OZ of the item that makes the work necessary ("triggered_by_oz").
+  If you cannot name one, do not report it.
+- Do not report work that plausibly belongs to another trade's LV in this project.
+- Text like [PERSON_012] is anonymisation; ignore it. Answer with JSON only."""
 
 PROMPT_MISSING = """Project trades (each has its own LV): {trades}
 
@@ -61,6 +79,7 @@ Its items (OZ | short text | qty unit):
 List at most 5 missing items. JSON format:
 {{"missing": [{{
   "item": "<German name of the missing work>",
+  "triggered_by_oz": "<OZ of the item in the list above that makes this work necessary>",
   "explanation": "<one short English sentence why it is needed and missing>",
   "question_de": "<ready-to-send German question to the client>",
   "confidence": <0.0-1.0 how sure you are it is really missing>,
@@ -87,7 +106,7 @@ def _notes_for(boq: BoQ, items: list[Item], limit: int = 2500) -> str:
 
 def review_items(boq: BoQ, llm: LLM, own_trades: list[str] = DEFAULT_OWN_TRADES,
                  progress: Optional[Callable[[float, str], None]] = None) -> dict[str, dict]:
-    """LLM review of all items in batches. Returns {oz: entry} with trade, specialist, price, issues."""
+    """LLM review of all items in batches. Returns {oz: entry} with the issues the model found."""
     items = [i for i in boq.items]
     results: dict[str, dict] = {}
     batches = [items[k:k + BATCH] for k in range(0, len(items), BATCH)]
@@ -107,11 +126,16 @@ def review_items(boq: BoQ, llm: LLM, own_trades: list[str] = DEFAULT_OWN_TRADES,
 
 
 def find_missing(boq: BoQ, llm: LLM, progress: Optional[Callable[[float, str], None]] = None) -> dict[str, list[dict]]:
-    """Per trade: items an experienced estimator would expect but the LV doesn't contain."""
+    """Per trade: items an experienced estimator would expect but the LV doesn't contain.
+
+    The model must name the item that triggers the need (triggered_by_oz). Findings without a valid
+    trigger, with low confidence, or whose work already appears somewhere in the project are dropped.
+    """
     by_trade: dict[str, list[Item]] = defaultdict(list)
     for it in boq.items:
         by_trade[it.section_path[0] if it.section_path else "LV"].append(it)
     trades = list(by_trade)
+    project_text = " ".join(i.short_text.lower() for i in boq.items)
     out: dict[str, list[dict]] = {}
     for n, (trade, items) in enumerate(by_trade.items()):
         if progress:
@@ -119,19 +143,71 @@ def find_missing(boq: BoQ, llm: LLM, progress: Optional[Callable[[float, str], N
         lines = "\n".join(f"{i.oz} | {i.short_text[:90]} | {i.qty if i.qty is not None else '?'} {i.unit}"
                           for i in items[:200])
         data = llm.ask_json(SYSTEM_MISSING, PROMPT_MISSING.format(trades=", ".join(trades), trade=trade, items=lines))
-        out[trade] = data.get("missing", []) if isinstance(data, dict) else []
+        valid_oz = {i.oz for i in items[:200]}
+        kept = []
+        for m in (data.get("missing", []) if isinstance(data, dict) else []):
+            if str(m.get("triggered_by_oz", "")).strip() not in valid_oz:
+                continue                                    # no evidence in the LV: likely an inference
+            try:
+                if float(m.get("confidence") or 0) < 0.6:
+                    continue
+            except (TypeError, ValueError):
+                continue
+            words = [w for w in str(m.get("item", "")).lower().replace("-", " ").split() if len(w) >= 4]
+            if words and words[0] in project_text:
+                continue                                    # that work already appears somewhere in the project
+            kept.append(m)
+        out[trade] = kept
     if progress:
         progress(1.0, "Completeness check done")
     return out
 
 
+# German first word of an AI "missing" suggestion -> words a rule finding for the same work contains
+_SAME_WORK = {
+    "schalung": ["formwork", "schalung"],
+    "bewehrung": ["rebar", "bewehrung", "betonstahl"],
+    "betonstahl": ["rebar", "bewehrung", "betonstahl"],
+    "verfüllung": ["backfill", "verfüll"],
+    "bodenabfuhr": ["disposal", "abfuhr"],
+    "abfuhr": ["disposal", "abfuhr"],
+    "druckprobe": ["pressure test", "druckprob"],
+    "druckprüfung": ["pressure test", "druckprob"],
+    "desinfektion": ["disinfection", "desinfekt"],
+    "spülung": ["disinfection", "spülung"],
+    "asphalt": ["asphalt"],
+    "baustelleneinrichtung": ["site setup", "baustelleneinrichtung"],
+}
+
+
+def _already_found(item_name: str, existing: list[Risk]) -> bool:
+    """True if a rule finding (rounds 1/2) already covers the work the AI says is missing."""
+    words = [w for w in item_name.lower().replace("-", " ").split() if len(w) >= 4]
+    if not words:
+        return False
+    keys = _SAME_WORK.get(words[0], [words[0]])
+    for r in existing:
+        if r.status == "dismissed":
+            continue
+        text = f"{r.title} {r.reason}".lower()
+        if any(k in text for k in keys):
+            return True
+    return False
+
+
 def to_risks(boq: BoQ, review: dict[str, dict], missing: dict[str, list[dict]],
-             item_values: dict[str, float]) -> list[Risk]:
+             item_values: dict[str, float], existing: Optional[list[Risk]] = None) -> list[Risk]:
     """Turn LLM findings into Risks with € values (plain math on top of the findings).
 
-    item_values: {oz: estimated item value in €} from the PriceBook or the AI price estimate.
+    The AI suggests a tag per issue (ask / price_in / document). Safety rules on top:
+    contradictions are always "ask" (obvious gap, keeps the right to claim), unknown or incomplete
+    suggestions fall back to "ask". The estimator can change every tag in the table.
+    item_values: {oz: estimated item value in €} from the PriceBook (real, own or AI prices).
+    existing: findings from rounds 1/2; AI "missing" suggestions they already cover are dropped,
+    so the same gap is not counted (and asked) twice.
     """
     risks: list[Risk] = []
+    existing = existing or []
     share = {"vague": (0.15, 0.3, "Unclear description"),
              "contradiction": (0.10, 0.5, "Contradiction in the LV"),
              "missing_info": (0.15, 0.3, "Missing information")}
@@ -143,17 +219,35 @@ def to_risks(boq: BoQ, review: dict[str, dict], missing: dict[str, list[dict]],
         for issue in entry.get("issues", []) or []:
             typ = issue.get("type", "vague")
             cost_share, prob, title = share.get(typ, share["vague"])
+            tag = str(issue.get("suggested_tag") or "ask").strip().lower()
+            question = str(issue.get("question_de") or "").strip()
+            assumption = str(issue.get("assumption_de") or "").strip()
+            markup = str(issue.get("markup_reason") or "").strip()
+            if typ == "contradiction" or tag not in ("ask", "price_in", "document"):
+                tag = "ask"                                  # obvious / unknown: the safe default
+            if tag == "document" and not assumption:
+                tag = "ask"                                  # no assumption text to record: ask instead
+            if tag == "ask" and not question:                # switched to ask without a drafted question
+                kind = "widersprüchlichen" if typ == "contradiction" else "unklaren"
+                question = (f"Pos. {it.oz}: Bitte klären Sie die {kind} Angaben zu dieser Position "
+                            f"({it.short_text[:50]}).")
+            reason = f"{issue.get('explanation', '')} (AI finding; € = {cost_share:.0%} of item value ≈€{value:,.0f})"
+            if tag == "document":
+                reason += f" Assumption for your calculation: «{assumption}»"
+            elif tag == "price_in" and markup:
+                reason += f" Markup covers: {markup}"
             risks.append(Risk(
-                rule_id="R3.1", stage=STAGE, oz=it.oz, title=title,
-                reason=f"{issue.get('explanation', '')} (AI finding; € = {cost_share:.0%} of item value "
-                       f"≈€{value:,.0f})",
+                rule_id="R3.1", stage=STAGE, oz=it.oz, title=title, reason=reason,
                 cost_if_happens_eur=round(value * cost_share, 2), probability=prob,
-                obvious=(typ == "contradiction"), tag="ask", question=issue.get("question_de", ""),
+                obvious=(typ == "contradiction"), tag=tag,
+                question=question if tag == "ask" else "",
             ))
 
-    # Missing items per trade (AI cost estimate, clearly labelled)
+    # Missing items per trade (AI cost estimate, clearly labelled): missing work is asked about
     for trade, items in missing.items():
         for m in items:
+            if _already_found(str(m.get("item", "")), existing):
+                continue                                    # a rule already found this gap: don't double count
             low = float(m.get("cost_low_eur") or 0)
             high = float(m.get("cost_high_eur") or low)
             mid = (low + high) / 2

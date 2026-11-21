@@ -1,10 +1,11 @@
 """LV Risk Check – Streamlit app.
 
 Run from the repo root:
-    streamlit run app/main.py
+    python -m streamlit run app/main.py --server.headless true
 """
 from __future__ import annotations
 
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -39,7 +40,34 @@ SAMPLE_DIR = ROOT / "data" / "private"  # challenge LVs, git-ignored
 LV_SUFFIXES = {".x83", ".x84", ".x86", ".d83", ".d84", ".d86", ".pdf"}   # pickable in the sidebar
 PROJECT_OPTION = "▶ Demo project 79-222 (all trade LVs, PDF)"
 
-st.set_page_config(page_title="LV Risk Check", layout="wide")
+# Colours: change these to match your .streamlit/config.toml (BLUE_FILL = same blue as RGB with 12 % opacity)
+BLUE = "#1F3A5F"
+BLUE_FILL = "rgba(31,58,95,0.12)"
+LIGHT = "#F3F6FA"
+BORDER = "#E1E8F0"
+
+st.set_page_config(page_title="LV Risk Check", page_icon="🏗️", layout="wide")
+
+
+def inject_style() -> None:
+    """Spacing, metric cards, step headers. CSS selectors can change between Streamlit versions."""
+    st.markdown(
+        f"""
+        <style>
+        .block-container {{padding-top: 1.5rem; padding-bottom: 3rem; max-width: 1400px;}}
+        h1 {{font-size: 1.9rem; margin-bottom: 0.2rem;}}
+        .block-container h2 {{border-bottom: 2px solid {BLUE}; padding-bottom: 0.3rem; margin-top: 2rem;}}
+        h3 {{margin-top: 1.2rem;}}
+        div[data-testid="stMetric"] {{
+            background: {LIGHT}; border: 1px solid {BORDER}; border-radius: 10px; padding: 0.7rem 1rem;
+        }}
+        div[data-testid="stMetricLabel"] p {{font-size: 0.8rem; color: #5B6B7F;}}
+        div[data-testid="stMetricValue"] {{font-size: 1.6rem;}}
+        footer {{visibility: hidden;}}
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
 
 
 @st.cache_data(show_spinner="Reading LV …")
@@ -124,6 +152,21 @@ def open_exposure(risks: list[Risk]) -> float:
     return round(sum(r.exposure_eur for r in risks if r.status != "dismissed"), 2)
 
 
+def summary_banner(risks: dict, bid: dict | None) -> None:
+    """Five big numbers at the top of the page."""
+    groups = [risks.get("spec") or [], risks.get("r1") or [], risks.get("r2") or [], risks.get("r3") or []]
+    not_dismissed = [r for g in groups for r in g if r.status != "dismissed"]
+    to_act_on = [r for r in not_dismissed if r.tag != "flag"]
+    exposure = sum(r.exposure_eur for r in not_dismissed)
+    questions = sum(1 for r in to_act_on if r.tag == "ask" and r.question)
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric("€ at risk", f"€{exposure:,.0f}", help="Probability × cost, findings not dismissed")
+    c2.metric("Findings to act on", len(to_act_on))
+    c3.metric("Questions to send", questions)
+    c4.metric("Recommended bid", f"€{bid['bid']:,.0f}" if bid else "–")
+    c5.metric("Chance of winning", f"{bid['win_prob']:.0%}" if bid else "–")
+
+
 def round_view(title: str, key: str, risks: list[Risk]) -> None:
     """Show one approval round: real findings first, info flags folded away."""
     st.subheader(title)
@@ -168,32 +211,42 @@ def round_view(title: str, key: str, risks: list[Risk]) -> None:
 
 
 def main() -> None:
-    st.title("LV Risk Check")
-    st.caption("Runs locally · your LV and prices never leave this computer")
+    inject_style()
 
+    # ---- Sidebar (runs first so the caption below can depend on the chosen model)
     with st.sidebar:
-        st.header("1 · Import")
+        st.header("Import")
         upload = st.file_uploader("Upload an LV (GAEB or PDF)", type=sorted(s[1:] for s in SUPPORTED))
         samples = sorted(p.name for p in SAMPLE_DIR.glob("*") if p.suffix.lower() in LV_SUFFIXES)
         has_project = any(SAMPLE_DIR.glob("LV_*.pdf"))
         sample = st.selectbox("…or pick a sample", ["—"] + ([PROJECT_OPTION] if has_project else []) + samples)
 
-        st.header("Prices")
-        inflation = st.number_input("Construction price increase per year (%)", 0.0, 15.0, 3.0, 0.5,
-                                    help="Lifts old reference prices to today. Check the Destatis "
-                                         "Baupreisindex and adjust.") / 100
-        price_csv = st.file_uploader("Your own price list (CSV: text; unit; price)", type=["csv", "txt"],
-                                     help="Subcontractor quotes or past calculations. Your prices beat "
-                                          "all reference prices.")
+        with st.expander("Prices", expanded=False):
+            inflation = st.number_input("Construction price increase per year (%)", 0.0, 15.0, 3.0, 0.5,
+                                        help="Lifts old reference prices to today. Check the Destatis "
+                                             "Baupreisindex and adjust.") / 100
+            price_csv = st.file_uploader("Your own price list (CSV: text; unit; price)", type=["csv", "txt"],
+                                         help="Subcontractor quotes or past calculations. Your prices beat "
+                                              "all reference prices.")
 
-        st.header("AI settings (round 3)")
-        provider = st.radio("Model", ["claude", "ollama"], horizontal=True,
-                            format_func=lambda p: "Claude API" if p == "claude" else "Local (Ollama)",
-                            help="Local keeps all data on this machine. Claude is used for the hackathon (anonymised data).")
-        api_key = st.text_input("Anthropic API key", type="password", help="Or set ANTHROPIC_API_KEY") \
-            if provider == "claude" else ""
-        own_trades = st.text_input("Our own trades", ", ".join(DEFAULT_OWN_TRADES),
-                                   help="Items outside these trades are flagged as specialist work (get quote).")
+        with st.expander("AI settings", expanded=not os.environ.get("ANTHROPIC_API_KEY")):
+            provider = st.radio("Model", ["claude", "ollama"], horizontal=True,
+                                format_func=lambda p: "Claude API" if p == "claude" else "Local (Ollama)",
+                                help="Local keeps all data on this machine. Claude is used for the hackathon (anonymised data).")
+            api_key = st.text_input("Anthropic API key", type="password", help="Or set ANTHROPIC_API_KEY") \
+                if provider == "claude" else ""
+            own_trades = st.text_input("Our own trades", ", ".join(DEFAULT_OWN_TRADES),
+                                       help="Items outside these trades are flagged as specialist work (get quote).")
+
+    # ---- Title, honest privacy line, banner placeholder
+    st.title("LV Risk Check")
+    if provider == "ollama":
+        st.caption("Runs on this computer · your LV and prices never leave it")
+    else:
+        st.caption("Rules, prices and simulation run on this computer · LV text goes to the Claude API only when "
+                   "you click an AI button (swappable for a local model)")
+    st.caption("Step 1 Prices · Step 2 Checks · Step 3 Bid · Step 4 Report")
+    banner_slot = st.container()
 
     try:
         if upload is not None:
@@ -219,6 +272,7 @@ def main() -> None:
         help="Enable for a full project or when this tender includes project-wide site setup.",
     )
 
+    # ---- The LV
     st.subheader(f"{boq.project} · {boq.source_file}")
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Items", len(boq.items))
@@ -228,12 +282,13 @@ def main() -> None:
     st.caption(f"GAEB phase {boq.phase} · created with {boq.program or 'unknown software'}")
 
     df = items_table(boq)
-    st.dataframe(
-        df.drop(columns=["Long text"]),
-        width="stretch",
-        hide_index=True,
-        column_config={"Qty": st.column_config.NumberColumn(format="%.3f")},
-    )
+    with st.expander(f"All items ({len(boq.items)})"):
+        st.dataframe(
+            df.drop(columns=["Long text"]),
+            width="stretch",
+            hide_index=True,
+            column_config={"Qty": st.column_config.NumberColumn(format="%.3f")},
+        )
 
     with st.expander("Item details"):
         if not df.empty:
@@ -255,7 +310,7 @@ def main() -> None:
     if price_csv:
         st.sidebar.caption(f"Own prices loaded: {len(book.user)}" + (f" · {len(csv_problems)} rows skipped"
                                                                       if csv_problems else ""))
-    ai2 = st.session_state.get(f"ai2::{name}", {})          # step-2 AI: trades, specialist flags, AI prices
+    ai2 = st.session_state.get(f"ai2::{name}", {})          # step-1 AI: trades, specialist flags, AI prices
     book.ai = {oz: (v["unit_price_eur"], v.get("price_reason", "")) for oz, v in ai2.items() if v.get("unit_price_eur")}
     if state_key not in st.session_state:
         st.session_state[state_key] = {"r1": run_round1(boq), "r2": run_round2(boq, book), "r3": None}
@@ -270,10 +325,10 @@ def main() -> None:
             )
         round2_findings = risks["r2_with_site_setup"]
 
-    # ---- Triage
-    st.divider()
+    # ====================================================================== Step 1 · Prices and triage
+    st.header("Step 1 · Prices and triage")
     tri = triage(boq, book)
-    st.subheader("Triage · where the money is")
+    st.subheader("Where the money is")
     c1, c2, c3 = st.columns(3)
     c1.metric("Estimated LV value (priced items)", f"€{tri['total_value']:,.0f}")
     c2.metric("Items carrying 80% of the value", f"{len(tri['focus'])} of {len(boq.items)}")
@@ -330,14 +385,17 @@ def main() -> None:
         if changed:
             st.rerun()
 
+    # ====================================================================== Step 2 · Checks
+    st.header("Step 2 · Checks")
+    st.caption("Plain-code checks first, AI last. Approve or dismiss each finding, and change its tag or probability.")
+
     if ai2 and "spec" not in risks:
         values = {oz: v.value for oz, v in tri["values_by_oz"].items() if v.value}
         risks["spec"] = specialist_risks(boq, ai2, values)
     if risks.get("spec"):
-        st.divider()
         round_view("Specialist work · get subcontractor quotes (from the AI step)", f"spec::{name}", risks["spec"])
+        st.divider()
 
-    st.divider()
     round_view("Round 1 · Simple checks", f"r1::{name}", risks["r1"])
     st.divider()
     round_view("Round 2 · Completeness and consistency",
@@ -346,7 +404,7 @@ def main() -> None:
     # ---- Round 3 (AI)
     st.divider()
     if risks["r3"] is None:
-        st.subheader("Round 3 · AI check (text, trades, missing work)")
+        st.subheader("Round 3 · AI check (unclear text, missing work)")
         llm = LLM(provider=provider, api_key=api_key or None)
         ok, msg = llm.available()
         st.caption(f"Model: {msg}" + ("" if ok else " – round 3 needs a model. Answers are cached on disk."))
@@ -359,23 +417,24 @@ def main() -> None:
             except Exception as exc:
                 st.error(f"AI check failed: {exc}")
                 return
-            values = {oz: v.value for oz, v in tri["values_by_oz"].items() if v.value}  # incl. step-2 AI prices
-            risks["r3"] = to_risks(boq, review, missing, values)
+            values = {oz: v.value for oz, v in tri["values_by_oz"].items() if v.value}  # incl. step-1 AI prices
+            risks["r3"] = to_risks(boq, review, missing, values, existing=risks["r1"] + round2_findings)
             st.session_state[f"llm_stats::{name}"] = (llm.calls, llm.cache_hits, llm.input_tokens, llm.output_tokens)
             st.rerun()
     else:
-        round_view("Round 3 · AI check (text, trades, missing work)", f"r3::{name}", risks["r3"])
+        round_view("Round 3 · AI check (unclear text, missing work)", f"r3::{name}", risks["r3"])
         stats = st.session_state.get(f"llm_stats::{name}")
         if stats:
             st.caption(f"AI calls: {stats[0]} new, {stats[1]} from cache · tokens in/out: {stats[2]:,}/{stats[3]:,}")
 
     active_risks = {**risks, "r2": round2_findings}
     exposure_chart(active_risks)
+
+    # ====================================================================== Step 3 · Bid decision
     bid_section(active_risks, tri["total_value"], boq, LLM(provider=provider, api_key=api_key or None))
 
-    # ---- Risk report
-    st.divider()
-    st.subheader("Risk report")
+    # ====================================================================== Step 4 · Risk report
+    st.header("Step 4 · Risk report")
     deadline = st.date_input("Deadline for questions to the client (from the tender letter)", value=None)
     all_risks = (risks.get("spec") or []) + risks["r1"] + round2_findings + (risks["r3"] or [])
     report = build_report(boq, all_risks, st.session_state.get("last_bid"), deadline)
@@ -383,11 +442,15 @@ def main() -> None:
                        file_name=f"Risk_report_{Path(name).stem}.xlsx",
                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
+    # ---- Fill the banner at the top now that the bid of this run is known
+    with banner_slot:
+        summary_banner(active_risks, st.session_state.get("last_bid"))
+
 
 def bid_section(risks: dict, lv_value: float, boq, llm) -> None:
     """Monte Carlo: chance of winning and expected profit per markup, with what-if sliders."""
-    st.divider()
-    st.subheader("Bid decision · chance of winning vs markup")
+    st.header("Step 3 · Bid decision")
+    st.caption("Chance of winning vs markup")
     all_risks = (risks.get("spec") or []) + risks["r1"] + risks["r2"] + (risks["r3"] or [])
     priced_in, open_list = open_risks_from(all_risks)
 
@@ -463,23 +526,34 @@ def bid_section(risks: dict, lv_value: float, boq, llm) -> None:
 
 
 def exposure_chart(risks: dict) -> None:
-    """€ at risk left unhandled: the full (non-dismissed) exposure, minus what the estimator
-    has handled (approved with an action) round after round."""
-    rounds = [("specialist check", risks.get("spec") or []), ("Round 1", risks["r1"]), ("Round 2", risks["r2"]),
-              ("Round 3", risks["r3"] or [])]
-    all_risks = [r for _, rs in rounds for r in rs if r.status != "dismissed"]
-    start = sum(r.exposure_eur for r in all_risks)
+    """€ at risk left unhandled, after each check. Approving a finding with an action counts as handled."""
+    rounds = [("Specialist check", risks.get("spec") or []), ("Round 1", risks.get("r1") or []),
+              ("Round 2", risks.get("r2") or []), ("Round 3 (AI)", risks.get("r3") or [])]
+    active = [r for _, rs in rounds for r in rs if r.status != "dismissed"]
+    start = sum(r.exposure_eur for r in active)
     labels, values, left = ["LV as received"], [start], start
     for label, rs in rounds:
         handled = sum(r.exposure_eur for r in rs if r.status == "approved" and r.tag != "flag")
-        left -= handled
-        labels.append(f"after {label}")
-        values.append(max(left, 0))
+        left = max(left - handled, 0.0)
+        labels.append(f"After {label}")
+        values.append(left)
+
     st.divider()
     st.subheader("€ at risk left unhandled")
-    fig = go.Figure(go.Scatter(x=labels, y=values, mode="lines+markers+text",
-                               text=[f"€{v:,.0f}" for v in values], textposition="top center"))
-    fig.update_layout(height=320, margin=dict(l=10, r=10, t=10, b=10), yaxis_title="€", showlegend=False)
+    fig = go.Figure(go.Scatter(
+        x=labels, y=values, mode="lines+markers+text",
+        text=[f"€{v:,.0f}" for v in values], textposition="top center",
+        line=dict(color=BLUE, width=3), marker=dict(size=10),
+        fill="tozeroy", fillcolor=BLUE_FILL,
+    ))
+    fig.update_layout(
+        template="plotly_white", height=340, margin=dict(l=10, r=10, t=30, b=10),
+        yaxis=dict(title="€", range=[0, max(start * 1.3, 1)]), showlegend=False,
+    )
+    if start > 0:
+        share = 1 - values[-1] / start
+        fig.add_annotation(x=labels[-1], y=values[-1], text=f"{share:.0%} handled", showarrow=True,
+                           arrowhead=2, ax=0, ay=-50, font=dict(color=BLUE))
     st.plotly_chart(fig, width="stretch")
     st.caption("Approving a finding with an action (ask, price in, document, get quote) counts it as handled. "
                "Dismissed findings are removed from the total.")

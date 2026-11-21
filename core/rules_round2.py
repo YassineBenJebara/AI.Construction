@@ -29,6 +29,12 @@ def _is_surcharge(it: Item) -> bool:
     return _low(it.short_text).startswith("zulage")
 
 
+def _head(it: Item) -> str:
+    """First word of the short text = what the item IS ('Wandschlitz Beton' is a slot, not concrete)."""
+    words = re.findall(r"[a-zäöüß\-]+", _low(it.short_text))
+    return words[0].strip("-") if words else ""
+
+
 # ---------------------------------------------------------------------------
 # Lookup tables (extend these to add rules)
 # ---------------------------------------------------------------------------
@@ -53,7 +59,18 @@ class CompanionRule:
     probability: float = 0.8
     requires: list[str] = field(default_factory=list)      # LV must mention one of these for the rule to apply
     skip: list[str] = field(default_factory=list)          # trigger item text contains these -> rule not applied
+    head_only: bool = False         # trigger must be the item's head word ending (e.g. "...rohr"), not any word
 
+
+# German names for the missing work, used in the questions to the client
+PARTNER_DE = {
+    "backfill or soil disposal": "Verfüllung bzw. Bodenabfuhr",
+    "pressure test": "Druckprobe",
+    "flushing and disinfection": "Spülung und Desinfektion",
+    "asphalt restoration": "Wiederherstellung der Asphaltdecke",
+    "formwork": "Schalung",
+    "rebar": "Bewehrung (Betonstahl)",
+}
 
 COMPANIONS: list[CompanionRule] = [
     CompanionRule(
@@ -67,16 +84,18 @@ COMPANIONS: list[CompanionRule] = [
     ),
     CompanionRule(
         name="Water pipe without pressure test",
+        head_only=True,
         trigger=["rohr", "leitung"],
         partners=["druckprob", "druckprüf", "dichtheitsprüf"],
         partner_label="pressure test",
         price_keyword="druckprobe", partner_unit="psch", lump_cost=1500.0,
-        requires=["trinkwasser", "wasserleitung", "wasserversorgung", "druckrohr"],
+        requires=["trinkwasser", "wasserversorgung", "druckrohr", " wasserleitung", "\nwasserleitung"],
         skip=["schutzrohr", "leerrohr", "kabelschutz", "halter", "demontage", "abbruch", "graben", "aushub",
               "markier", "warnband"],
     ),
     CompanionRule(
         name="Drinking-water pipe without flushing / disinfection",
+        head_only=True,
         trigger=["rohr", "leitung"],
         partners=["desinfekt", "spülung", "spülen", "chlorung"],
         partner_label="flushing and disinfection",
@@ -118,8 +137,8 @@ REQUIRED_ITEMS = [
 ]
 
 SOIL_SPEC = re.compile(r"homogenbereich|bodenklasse|bodengruppe|bodenart|bodenkennwert", re.I)
-CONCRETE_CLASS = re.compile(r"\bC\s?\d{2}\s?/\s?\d{2}\b")
-EXPOSURE_CLASS = re.compile(r"\bX[CDFASM]\d\b")
+CONCRETE_CLASS = re.compile(r"\bL?C\s?\d{1,3}\s?/\s?\d{1,3}\b")      # C8/10 … C100/115, LC = lightweight
+EXPOSURE_CLASS = re.compile(r"\bX(?:0|[CDFASM]\d)\b")
 PIPE_SIZE = re.compile(r"\bDN\s?(?:/\s?OD)?\s?\d+|\bOD\s?\d+|\bd\s?=?\s?\d{2,4}\b|\d{2,4}\s?mm|[øØ]\s?\d+|\bAD\s?\d+|\bDA\s?\d+", re.I)
 # "komplett" / "sämtliche" usually mean "complete delivery", not open scope, so they are left out
 OPEN_WORDS = ["alle erforderlichen", "nach erfordernis", "nach bedarf", "inkl. aller nebenarbeiten",
@@ -139,7 +158,8 @@ def r2_1_companions(boq: BoQ, book: PriceBook) -> list[Risk]:
             continue
         triggers = [i for i in boq.items
                     if not _is_surcharge(i)
-                    and any(t in _low(i.short_text) for t in rule.trigger)
+                    and (any(_head(i).endswith(t) for t in rule.trigger) if rule.head_only
+                         else any(t in _low(i.short_text) for t in rule.trigger))
                     and not any(s in _low(i.text) for s in rule.skip)]
         if not triggers:
             continue
@@ -161,8 +181,8 @@ def r2_1_companions(boq: BoQ, book: PriceBook) -> list[Risk]:
                    f"(e.g. {ozs[0]}: {triggers[0].short_text[:60]}). Cost if you must do it unpaid: {basis}.",
             cost_if_happens_eur=round(cost, 2), probability=rule.probability, obvious=True, tag="ask",
             question=f"Zu Pos. {', '.join(ozs[:3])}{' u.a.' if len(ozs) > 3 else ''}: Im LV ist keine Position für "
-                     f"{rule.partner_label} enthalten. Ist diese Leistung in anderen Positionen einzurechnen, "
-                     f"in einem anderen Los enthalten, oder wird sie nachträglich beauftragt?",
+                     f"{PARTNER_DE.get(rule.partner_label, rule.partner_label)} enthalten. Ist diese Leistung in "
+                     f"anderen Positionen einzurechnen, in einem anderen Los enthalten, oder wird sie nachträglich beauftragt?",
         ))
     return out
 
@@ -213,7 +233,7 @@ def r2_3_missing_specs(boq: BoQ, book: PriceBook) -> list[Risk]:
     notes_raw = "\n".join(n.text for n in boq.notes)   # regexes are case-sensitive (C25/30, XC4)
     notes_has_class = bool(CONCRETE_CLASS.search(notes_raw))
     for it in boq.items:
-        if any(k in _low(it.short_text) for k in ("ortbeton", "stahlbeton", "beton ")) and not _is_surcharge(it):
+        if _head(it).endswith("beton") and not _is_surcharge(it):
             if any(k in _low(it.text) for k in NOT_CAST_CONCRETE) or CONCRETE_CLASS.search(it.text) or notes_has_class:
                 continue
             price, _, _ = book.estimate(it)
@@ -231,7 +251,8 @@ def r2_3_missing_specs(boq: BoQ, book: PriceBook) -> list[Risk]:
         if not head or _is_surcharge(it):
             continue
         is_pipe = head[0].strip("-").endswith("rohr") or head[0].startswith("rohrleitung")
-        if any(k in _low(it.short_text) for k in ("markier", "warnband", "ortung", "trassenband", "schild")):
+        if any(k in _low(it.short_text) for k in ("markier", "warnband", "ortung", "trassenband", "schild",
+                                                   "schutzrohr", "leerrohr")) or "passend zu" in _low(it.text):
             is_pipe = False  # marking tape and signs follow the pipe; they have no diameter of their own
         if is_pipe and norm_unit(it.unit) == "m" and not PIPE_SIZE.search(it.text):
             price, _, _ = book.estimate(it)
