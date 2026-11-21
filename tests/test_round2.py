@@ -22,7 +22,7 @@ def planted_lv() -> BoQ:
 
 
 def test_rules_fire():
-    risks = run_round2(planted_lv(), PriceBook())
+    risks = run_round2(planted_lv(), PriceBook(), check_site_setup=True)
     titles = {r.title for r in risks}
     for expected in [
         "Excavation without backfill or disposal",
@@ -40,8 +40,15 @@ def test_rules_fire():
     assert sum(r.exposure_eur for r in risks) > 0
 
 
+def test_site_setup_requires_project_scope():
+    boq = planted_lv()
+    assert not any(r.rule_id == "R2.2" for r in run_round2(boq, PriceBook()))
+    boq.notes.append(Note([], "Baustelleneinrichtung ist in einem anderen Los enthalten."))
+    assert not any(r.rule_id == "R2.2" for r in run_round2(boq, PriceBook(), check_site_setup=True))
+
+
 if __name__ == "__main__":
-    risks = run_round2(planted_lv(), PriceBook())
+    risks = run_round2(planted_lv(), PriceBook(), check_site_setup=True)
     for r in risks:
         print(f"{r.rule_id} {str(r.oz):<8} €{r.exposure_eur:>8,.0f}  {r.title}")
     print(f"total € at risk: {sum(r.exposure_eur for r in risks):,.0f}")

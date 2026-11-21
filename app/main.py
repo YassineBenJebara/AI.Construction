@@ -21,7 +21,7 @@ from core.importer import SUPPORTED, load_any, load_project  # noqa: E402
 from core.models import BoQ, Risk  # noqa: E402
 from core.prices import PriceBook  # noqa: E402
 from core.rules_round1 import run_round1  # noqa: E402
-from core.rules_round2 import run_round2  # noqa: E402
+from core.rules_round2 import r2_2_required_items, run_round2  # noqa: E402
 from core.llm import LLM  # noqa: E402
 from core.rules_round3 import DEFAULT_OWN_TRADES, ai_unit_prices, find_missing, review_items, to_risks  # noqa: E402
 from core.triage import triage  # noqa: E402
@@ -212,6 +212,13 @@ def main() -> None:
         st.error(f"Could not read the LV: {exc}")
         return
 
+    check_site_setup = st.sidebar.checkbox(
+        "Check project-wide site setup",
+        value=upload is None and sample == PROJECT_OPTION,
+        key=f"check_site_setup::{name}",
+        help="Enable for a full project or when this tender includes project-wide site setup.",
+    )
+
     st.subheader(f"{boq.project} · {boq.source_file}")
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Items", len(boq.items))
@@ -254,6 +261,15 @@ def main() -> None:
         st.session_state[state_key] = {"r1": run_round1(boq), "r2": run_round2(boq, book), "r3": None}
     risks = st.session_state[state_key]
 
+    round2_findings = risks["r2"]
+    if check_site_setup:
+        if "r2_with_site_setup" not in risks:
+            site_setup = r2_2_required_items(boq, book, check_site_setup=True)
+            risks["r2_with_site_setup"] = sorted(
+                round2_findings + site_setup, key=lambda finding: -finding.exposure_eur
+            )
+        round2_findings = risks["r2_with_site_setup"]
+
     # ---- Triage
     st.divider()
     tri = triage(boq, book)
@@ -270,7 +286,7 @@ def main() -> None:
         st.info(f"AI step done: {n_ai} prices suggested (labelled 'AI estimate'), {len(spec)} items flagged as "
                 f"specialist work outside your trades (≈€{spec_value:,.0f}) → get subcontractor quotes.")
     else:
-        llm2 = LLM(provider=provider, api_key=api_key or None)
+        llm2 = LLM(provider=provider, api_key=api_key or None, max_tokens=8000)
         ok2, msg2 = llm2.available()
         cols = st.columns([1, 2])
         if cols[0].button("AI: suggest missing prices + flag specialist trades", disabled=not ok2):
@@ -324,7 +340,8 @@ def main() -> None:
     st.divider()
     round_view("Round 1 · Simple checks", f"r1::{name}", risks["r1"])
     st.divider()
-    round_view("Round 2 · Completeness and consistency", f"r2::{name}", risks["r2"])
+    round_view("Round 2 · Completeness and consistency",
+               f"r2::{name}::{check_site_setup}", round2_findings)
 
     # ---- Round 3 (AI)
     st.divider()
@@ -352,14 +369,15 @@ def main() -> None:
         if stats:
             st.caption(f"AI calls: {stats[0]} new, {stats[1]} from cache · tokens in/out: {stats[2]:,}/{stats[3]:,}")
 
-    exposure_chart(risks)
-    bid_section(risks, tri["total_value"], boq, LLM(provider=provider, api_key=api_key or None))
+    active_risks = {**risks, "r2": round2_findings}
+    exposure_chart(active_risks)
+    bid_section(active_risks, tri["total_value"], boq, LLM(provider=provider, api_key=api_key or None))
 
     # ---- Risk report
     st.divider()
     st.subheader("Risk report")
     deadline = st.date_input("Deadline for questions to the client (from the tender letter)", value=None)
-    all_risks = (risks.get("spec") or []) + risks["r1"] + risks["r2"] + (risks["r3"] or [])
+    all_risks = (risks.get("spec") or []) + risks["r1"] + round2_findings + (risks["r3"] or [])
     report = build_report(boq, all_risks, st.session_state.get("last_bid"), deadline)
     st.download_button("Download risk report (Excel)", data=report, type="primary",
                        file_name=f"Risk_report_{Path(name).stem}.xlsx",

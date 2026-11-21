@@ -8,7 +8,7 @@ Works on the common AVA printout layout:
                                           4,000 St   ..........  ..........   <- quantity line
 Page headers/footers (company, project, "Übertrag", "Seite") are removed first.
 
-Text extraction uses `pdftotext -layout` (poppler) when installed, otherwise pdfplumber.
+Text extraction uses `pdftotext -layout` (poppler) when installed, otherwise pypdfium2.
 Layouts this parser can't read return few or no items; those can go to the LLM fallback later.
 """
 from __future__ import annotations

@@ -167,7 +167,11 @@ def r2_1_companions(boq: BoQ, book: PriceBook) -> list[Risk]:
     return out
 
 
-def r2_2_required_items(boq: BoQ, book: PriceBook) -> list[Risk]:
+def r2_2_required_items(
+    boq: BoQ, book: PriceBook, *, check_site_setup: bool = False
+) -> list[Risk]:
+    if not check_site_setup or not boq.items:
+        return []
     out = []
     lv = _lv_text(boq)
     for label, keywords, price_kw, default, prob in REQUIRED_ITEMS:
@@ -176,9 +180,11 @@ def r2_2_required_items(boq: BoQ, book: PriceBook) -> list[Risk]:
         cost = book.by_keyword(price_kw, "psch") or default
         out.append(Risk(
             rule_id="R2.2", stage=STAGE, oz=None, title=f"Missing: {label}",
-            reason=f"Every project needs this, but the LV has no item for it. Estimated cost €{cost:,.0f}.",
+            reason=f"Project-wide site setup is in the review scope, but the LV items and notes do not "
+                   f"mention it. Check where to include the cost. Estimated cost €{cost:,.0f}.",
             cost_if_happens_eur=cost, probability=prob, obvious=True, tag="ask",
-            question=f"Im LV ist keine Position für {label} enthalten. Bitte klären, wo diese Leistung zu kalkulieren ist.",
+            question="Wo ist die projektweite Baustelleneinrichtung einzukalkulieren? "
+                     "Ist sie bereits in einem anderen Los enthalten?",
         ))
     return out
 
@@ -301,14 +307,17 @@ def r2_7_notes_vs_items(boq: BoQ, book: PriceBook) -> list[Risk]:
     return out
 
 
-RULES = [r2_1_companions, r2_2_required_items, r2_3_missing_specs, r2_5_open_lump_sums,
+RULES = [r2_1_companions, r2_3_missing_specs, r2_5_open_lump_sums,
          r2_6_optional_share, r2_7_notes_vs_items]
 
 
-def run_round2(boq: BoQ, book: PriceBook) -> list[Risk]:
+def run_round2(
+    boq: BoQ, book: PriceBook, *, check_site_setup: bool = False
+) -> list[Risk]:
     findings: list[Risk] = []
     for rule in RULES:
         findings.extend(rule(boq, book))
+    findings.extend(r2_2_required_items(boq, book, check_site_setup=check_site_setup))
     findings.sort(key=lambda r: -r.exposure_eur)
     return findings
 
