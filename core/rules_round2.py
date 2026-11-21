@@ -328,8 +328,36 @@ def r2_7_notes_vs_items(boq: BoQ, book: PriceBook) -> list[Risk]:
     return out
 
 
+INCLUDE_WORDS = ["einzurechnen", "einzukalkulieren", "im einheitspreis enthalten"]
+
+
+def r2_8_included_extras(boq: BoQ, book: PriceBook) -> list[Risk]:
+    """The LV says extra work is to be included in the price ('sind einzurechnen'): add a markup.
+
+    Asking is pointless here (the LV already answers it), so the action is price_in.
+    """
+    out = []
+    for it in boq.items:
+        low = _low(it.text)
+        word = next((w for w in INCLUDE_WORDS if w in low), None)
+        if not word or _is_surcharge(it):
+            continue
+        price, src, _ = book.estimate(it)
+        value = (it.qty or 1) * (price or 0.0)
+        if value <= 0:
+            continue
+        cost = value * 0.2
+        out.append(Risk(
+            rule_id="R2.8", stage=STAGE, oz=it.oz, title="Extra work to include in your price",
+            reason=f"The LV says the extra effort is part of this item (\"{word}\"), so it can't be claimed later. "
+                   f"Cover it with a markup: 20% of the item value ≈€{value:,.0f}.",
+            cost_if_happens_eur=round(cost, 2), probability=0.8, tag="price_in",
+        ))
+    return out
+
+
 RULES = [r2_1_companions, r2_3_missing_specs, r2_5_open_lump_sums,
-         r2_6_optional_share, r2_7_notes_vs_items]
+         r2_6_optional_share, r2_7_notes_vs_items, r2_8_included_extras]
 
 
 def run_round2(

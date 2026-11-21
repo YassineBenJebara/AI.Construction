@@ -227,6 +227,8 @@ def r1_6_arithmetic(boq: BoQ) -> list[Risk]:
                        f"but the total says {it.total_price:,.2f}.",
                 cost_if_happens_eur=abs(expected - it.total_price), probability=1.0,
                 obvious=True, tag="ask",
+                question=f"Pos. {it.oz}: Der Gesamtbetrag ({it.total_price:,.2f} €) entspricht nicht "
+                         f"Menge × Einheitspreis ({expected:,.2f} €). Bitte prüfen und korrigieren.",
             ))
     return out
 

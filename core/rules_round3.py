@@ -42,7 +42,9 @@ Return ONLY items that have at least one issue. For each issue, also suggest wha
 - "price_in": the uncertainty is small or predictable; the contractor covers it with a markup on the item.
 - "document": it depends on something that has not happened yet (site conditions, dates, other trades);
   the contractor records an assumption in his calculation.
-If unsure, use "ask".
+If the LV says the information is only given after the award ("nach Auftragserteilung", "wird gesondert
+mitgeteilt"), prefer "document": asking will not get an answer. If the LV says the extra work is to be
+included in the price ("sind einzurechnen"), prefer "price_in". If unsure, use "ask".
 
 JSON format:
 {{"items": [{{
@@ -163,6 +165,25 @@ def find_missing(boq: BoQ, llm: LLM, progress: Optional[Callable[[float, str], N
     return out
 
 
+# Wording in the LV that decides the action, independent of the AI's choice
+DOCUMENT_HINTS = ["nach auftragserteilung", "nach auftrag ", "nach auftrag mitgeteilt", "nach auftrag.",
+                  "wird gesondert mitgeteilt", "werden gesondert mitgeteilt", "nach späterer abstimmung",
+                  "bestandsaufnahme erfolgt"]          # info only comes after the award: asking won't help
+PRICE_IN_HINTS = ["einzurechnen", "einzukalkulieren", "im einheitspreis enthalten", "mit einzurechnen"]
+DEFAULT_ASSUMPTION = ("Preis gilt unter der Annahme der im LV beschriebenen Ausführung; Mehraufwand aus "
+                      "erst nach Auftragserteilung mitgeteilten Angaben wird als Nachtrag angemeldet.")
+
+
+def _text_hint(it: Item) -> str:
+    """'document' / 'price_in' if the LV wording decides it, else ''."""
+    low = f"{it.short_text} {it.long_text}".lower()
+    if any(h in low for h in DOCUMENT_HINTS):
+        return "document"
+    if any(h in low for h in PRICE_IN_HINTS):
+        return "price_in"
+    return ""
+
+
 # German first word of an AI "missing" suggestion -> words a rule finding for the same work contains
 _SAME_WORK = {
     "schalung": ["formwork", "schalung"],
@@ -223,6 +244,11 @@ def to_risks(boq: BoQ, review: dict[str, dict], missing: dict[str, list[dict]],
             question = str(issue.get("question_de") or "").strip()
             assumption = str(issue.get("assumption_de") or "").strip()
             markup = str(issue.get("markup_reason") or "").strip()
+            hint = _text_hint(it)
+            if hint and typ != "contradiction":
+                tag = hint                                   # the LV wording decides (see DOCUMENT/PRICE_IN_HINTS)
+                if tag == "document" and not assumption:
+                    assumption = DEFAULT_ASSUMPTION
             if typ == "contradiction" or tag not in ("ask", "price_in", "document"):
                 tag = "ask"                                  # obvious / unknown: the safe default
             if tag == "document" and not assumption:
