@@ -4,7 +4,8 @@ Sources, in order of priority (first hit wins):
 1. A price the estimator typed in for this exact item (override)
 2. The company's own price list, imported as CSV (subcontractor quotes, past calculations)
 3. Prices from priced past LVs (here: the awarded .D86 / offer files), lifted to today with inflation
-4. A small default table per keyword (placeholders, labelled as such)
+4. An AI estimate for items with no real price (step 2 AI button), labelled "AI estimate"
+5. A small default table per keyword (placeholders, labelled as such)
 Otherwise: no price – the app asks the estimator to enter one.
 
 Note: all these are final unit prices (incl. site overheads, company overheads, risk & profit),
@@ -100,6 +101,7 @@ class PriceBook:
         self.refs: list[RefPrice] = []          # from priced past LVs
         self.user: list[RefPrice] = []          # from the company's CSV price list
         self.overrides: dict[str, float] = {}   # {oz: €/unit} typed in by the estimator
+        self.ai: dict[str, tuple[float, str]] = {}  # {oz: (€/unit, reason)} suggested by the AI, labelled as such
         self.inflation = inflation
         self.current_year = current_year or date.today().year
 
@@ -220,6 +222,9 @@ class PriceBook:
             lifted = self._today(ref)
             note = f" (from {ref.year}, +{self.inflation:.0%}/yr)" if lifted != ref.unit_price else ""
             return lifted, f"similar item in {ref.source}{note}", round(score, 2)
+        if item.oz in self.ai:
+            price, reason = self.ai[item.oz]
+            return price, f"AI estimate{': ' + reason if reason else ''} – please check", 0.4
         low = item.short_text.lower()
         if low.startswith("zulage"):  # surcharges are priced relative to another item; no default
             return None, "", 0.0

@@ -25,6 +25,7 @@ from core.rules_round2 import run_round2  # noqa: E402
 from core.llm import LLM  # noqa: E402
 from core.rules_round3 import DEFAULT_OWN_TRADES, ai_unit_prices, find_missing, review_items, to_risks  # noqa: E402
 from core.triage import triage  # noqa: E402
+from core.ai_prices import classify_and_price, specialist_risks  # noqa: E402
 import plotly.graph_objects as go  # noqa: E402
 from plotly.subplots import make_subplots  # noqa: E402
 from core.simulation import SimInput, open_risks_from, simulate  # noqa: E402
@@ -245,6 +246,8 @@ def main() -> None:
     if price_csv:
         st.sidebar.caption(f"Own prices loaded: {len(book.user)}" + (f" · {len(csv_problems)} rows skipped"
                                                                       if csv_problems else ""))
+    ai2 = st.session_state.get(f"ai2::{name}", {})          # step-2 AI: trades, specialist flags, AI prices
+    book.ai = {oz: (v["unit_price_eur"], v.get("price_reason", "")) for oz, v in ai2.items() if v.get("unit_price_eur")}
     if state_key not in st.session_state:
         st.session_state[state_key] = {"r1": run_round1(boq), "r2": run_round2(boq, book), "r3": None}
     risks = st.session_state[state_key]
@@ -257,6 +260,31 @@ def main() -> None:
     c1.metric("Estimated LV value (priced items)", f"€{tri['total_value']:,.0f}")
     c2.metric("Items carrying 80% of the value", f"{len(tri['focus'])} of {len(boq.items)}")
     c3.metric("Items without any price reference", len(tri["unpriced"]))
+    own = [t.strip() for t in own_trades.split(",") if t.strip()]
+    if ai2:
+        spec = [oz for oz, v in ai2.items() if v.get("specialist")]
+        spec_value = sum((tri["values_by_oz"][oz].value or 0) for oz in spec if oz in tri["values_by_oz"])
+        n_ai = sum(1 for v in ai2.values() if v.get("unit_price_eur"))
+        st.info(f"AI step done: {n_ai} prices suggested (labelled 'AI estimate'), {len(spec)} items flagged as "
+                f"specialist work outside your trades (≈€{spec_value:,.0f}) → get subcontractor quotes.")
+    else:
+        llm2 = LLM(provider=provider, api_key=api_key or None)
+        ok2, msg2 = llm2.available()
+        cols = st.columns([1, 2])
+        if cols[0].button("AI: suggest missing prices + flag specialist trades", disabled=not ok2):
+            needs = {v.item.oz for v in tri["unpriced"]}
+            bar = st.progress(0.0, "Starting …")
+            try:
+                st.session_state[f"ai2::{name}"] = classify_and_price(
+                    boq, llm2, needs, own, progress=lambda f, t: bar.progress(min(f, 1.0), t))
+            except Exception as exc:
+                st.error(f"AI step failed: {exc}")
+            else:
+                risks.pop("spec", None)               # rebuilt below with the new classification
+                st.rerun()
+        cols[1].caption(f"Model: {msg2}. Real prices always win; AI prices are labelled and you can change them."
+                        if ok2 else f"Optional – needs a model ({msg2}).")
+
     with st.expander(f"Check and enter prices ({len(tri['focus'])} focus items, "
                      f"{len(tri['unpriced'])} without price)", expanded=bool(tri["unpriced"]) and len(boq.items) < 400):
         st.caption("Type your own €/unit where a price is missing or wrong. Your price beats every other source.")
@@ -264,10 +292,13 @@ def main() -> None:
         price_df = pd.DataFrame([{"OZ": v.item.oz, "Short text": v.item.short_text, "Qty": v.item.qty,
                                   "Unit": v.item.unit, "€/unit": v.unit_price, "Value €": v.value,
                                   "Price source": v.source or "missing – please enter",
-                                  "Match": v.confidence} for v in rows])
+                                  "Match": v.confidence,
+                                  "Trade": ai2.get(v.item.oz, {}).get("trade", ""),
+                                  "Specialist": "get quote" if ai2.get(v.item.oz, {}).get("specialist") else ""}
+                                 for v in rows])
         edited_prices = st.data_editor(
             price_df, key=f"prices::{name}", hide_index=True, width="stretch",
-            disabled=["OZ", "Short text", "Qty", "Unit", "Value €", "Price source", "Match"],
+            disabled=["OZ", "Short text", "Qty", "Unit", "Value €", "Price source", "Match", "Trade", "Specialist"],
             column_config={"€/unit": st.column_config.NumberColumn(min_value=0.0, format="%.2f"),
                            "Value €": st.column_config.NumberColumn(format="€ %.0f"),
                            "Match": st.column_config.ProgressColumn(min_value=0.0, max_value=1.0,
@@ -280,6 +311,13 @@ def main() -> None:
                 changed = True
         if changed:
             st.rerun()
+
+    if ai2 and "spec" not in risks:
+        values = {oz: v.value for oz, v in tri["values_by_oz"].items() if v.value}
+        risks["spec"] = specialist_risks(boq, ai2, values)
+    if risks.get("spec"):
+        st.divider()
+        round_view("Specialist work · get subcontractor quotes (from the AI step)", f"spec::{name}", risks["spec"])
 
     st.divider()
     round_view("Round 1 · Simple checks", f"r1::{name}", risks["r1"])
@@ -302,14 +340,7 @@ def main() -> None:
             except Exception as exc:
                 st.error(f"AI check failed: {exc}")
                 return
-            ai_prices = ai_unit_prices(review)
-            values = {}
-            for it in boq.items:
-                v = tri["values_by_oz"].get(it.oz)
-                if v and v.value:
-                    values[it.oz] = v.value
-                elif it.oz in ai_prices and it.qty:
-                    values[it.oz] = it.qty * ai_prices[it.oz]   # AI estimate only where no real price exists
+            values = {oz: v.value for oz, v in tri["values_by_oz"].items() if v.value}  # incl. step-2 AI prices
             risks["r3"] = to_risks(boq, review, missing, values)
             st.session_state[f"llm_stats::{name}"] = (llm.calls, llm.cache_hits, llm.input_tokens, llm.output_tokens)
             st.rerun()
@@ -326,7 +357,7 @@ def main() -> None:
     st.divider()
     st.subheader("Risk report")
     deadline = st.date_input("Deadline for questions to the client (from the tender letter)", value=None)
-    all_risks = risks["r1"] + risks["r2"] + (risks["r3"] or [])
+    all_risks = (risks.get("spec") or []) + risks["r1"] + risks["r2"] + (risks["r3"] or [])
     report = build_report(boq, all_risks, st.session_state.get("last_bid"), deadline)
     st.download_button("Download risk report (Excel)", data=report, type="primary",
                        file_name=f"Risk_report_{Path(name).stem}.xlsx",
@@ -337,7 +368,7 @@ def bid_section(risks: dict, lv_value: float) -> None:
     """Monte Carlo: chance of winning and expected profit per markup, with what-if sliders."""
     st.divider()
     st.subheader("Bid decision · chance of winning vs markup")
-    all_risks = risks["r1"] + risks["r2"] + (risks["r3"] or [])
+    all_risks = (risks.get("spec") or []) + risks["r1"] + risks["r2"] + (risks["r3"] or [])
     priced_in, open_list = open_risks_from(all_risks)
 
     st.markdown("**Our cost (Zuschlagskalkulation)** – the simulation then chooses risk & profit (W&G)")
@@ -398,7 +429,8 @@ def bid_section(risks: dict, lv_value: float) -> None:
 def exposure_chart(risks: dict) -> None:
     """€ at risk left unhandled: the full (non-dismissed) exposure, minus what the estimator
     has handled (approved with an action) round after round."""
-    rounds = [("Round 1", risks["r1"]), ("Round 2", risks["r2"]), ("Round 3", risks["r3"] or [])]
+    rounds = [("specialist check", risks.get("spec") or []), ("Round 1", risks["r1"]), ("Round 2", risks["r2"]),
+              ("Round 3", risks["r3"] or [])]
     all_risks = [r for _, rs in rounds for r in rs if r.status != "dismissed"]
     start = sum(r.exposure_eur for r in all_risks)
     labels, values, left = ["LV as received"], [start], start

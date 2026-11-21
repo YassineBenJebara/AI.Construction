@@ -1,9 +1,9 @@
 """Round 3 – what rules can't see, using an LLM (Claude or a local model).
 
 Two checks:
-1. Item review (batches of items): unclear wording, contradictions with the notes, missing information,
-   trade classification (specialist work = outside the company's own trades), rough unit price estimate.
+1. Item review (batches of items): unclear wording, contradictions with the notes, missing information.
 2. Missing items per trade: "what would an experienced estimator expect here that isn't in the LV?"
+Trades, specialist work and missing prices are handled once in step 2 (core/ai_prices.py), not here.
 
 The LLM only finds and explains. € values stay plain math on top of its findings, and every AI-based
 number is labelled as such. The estimator approves every finding, as in the other rounds.
@@ -28,8 +28,7 @@ or a change order (Nachtrag). Standard VOB/STLB wording is not an issue.
 Text like [PERSON_012] or [FIRMA_003] is anonymisation: never report it as an issue.
 Answer with JSON only, no prose."""
 
-PROMPT_REVIEW = """Our company's own trades: {own_trades}.
-Preliminary notes of this LV (excerpt):
+PROMPT_REVIEW = """Preliminary notes of this LV (excerpt):
 <<<
 {notes}
 >>>
@@ -37,19 +36,16 @@ Preliminary notes of this LV (excerpt):
 Items:
 {items}
 
-For EVERY item return an entry. JSON format:
+Return ONLY items that have at least one issue. JSON format:
 {{"items": [{{
   "oz": "<oz exactly as given>",
-  "trade": "<short German trade name, e.g. Rohbau, Elektro, Sanitär, Estrich, Trockenbau, Dachabdichtung>",
-  "specialist": <true if this trade is NOT one of our own trades>,
-  "unit_price_eur": <rough typical unit price in EUR for this item in Germany, number, or null if unknown>,
   "issues": [{{
      "type": "vague" | "contradiction" | "missing_info",
      "explanation": "<one short English sentence: what is unclear and why it matters for the price>",
      "question_de": "<ready-to-send German question to the client (Bieterfrage), citing the OZ>"
   }}]
 }}]}}
-"issues" is usually an empty list."""
+Most items have no issue: return {{"items": []}} if none do."""
 
 SYSTEM_MISSING = """You are an experienced German construction estimator (Kalkulator) at a contractor.
 You check whether an LV for one trade is complete. Be conservative: only list work that is really
@@ -98,7 +94,7 @@ def review_items(boq: BoQ, llm: LLM, own_trades: list[str] = DEFAULT_OWN_TRADES,
     for n, batch in enumerate(batches):
         if progress:
             progress(n / max(len(batches), 1), f"AI review: items {n * BATCH + 1}–{n * BATCH + len(batch)} of {len(items)}")
-        prompt = PROMPT_REVIEW.format(own_trades=", ".join(own_trades), notes=_notes_for(boq, batch),
+        prompt = PROMPT_REVIEW.format(notes=_notes_for(boq, batch),
                                       items="\n".join(_item_line(i) for i in batch))
         data = llm.ask_json(SYSTEM_REVIEW, prompt)
         for entry in data.get("items", []) if isinstance(data, dict) else []:
@@ -154,22 +150,6 @@ def to_risks(boq: BoQ, review: dict[str, dict], missing: dict[str, list[dict]],
                 cost_if_happens_eur=round(value * cost_share, 2), probability=prob,
                 obvious=(typ == "contradiction"), tag="ask", question=issue.get("question_de", ""),
             ))
-
-    # Specialist work: one finding per trade, not per item
-    spec: dict[str, list[Item]] = defaultdict(list)
-    for it in boq.items:
-        entry = review.get(it.oz)
-        if entry and entry.get("specialist"):
-            spec[entry.get("trade") or "Fachgewerk"].append(it)
-    for trade, items in spec.items():
-        value = sum(item_values.get(i.oz, 0.0) or 0.0 for i in items)
-        risks.append(Risk(
-            rule_id="R3.2", stage=STAGE, oz=items[0].oz, related_oz=[i.oz for i in items[1:]],
-            title=f"Specialist work: {trade}",
-            reason=f"{len(items)} item(s) outside your own trades. High price uncertainty: get subcontractor "
-                   f"quotes before pricing. Estimated value ≈€{value:,.0f}; € at risk = 30% uncertainty.",
-            cost_if_happens_eur=round(value * 0.3, 2), probability=0.5, tag="get_quote",
-        ))
 
     # Missing items per trade (AI cost estimate, clearly labelled)
     for trade, items in missing.items():

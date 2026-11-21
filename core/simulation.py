@@ -114,7 +114,7 @@ def simulate(inp: SimInput, markups: np.ndarray | None = None) -> SimResult:
 
     win_p, exp_profit, prof_win, loss_win, near, clear = [], [], [], [], [], []
     for m in markups:
-        bid = c * (1 + m) + inp.priced_in_eur
+        bid = max(c * (1 + m) + inp.priced_in_eur, 1e-9)   # guard: a zero cost must not divide by zero
         if inp.award_rule == "second_lowest":
             # we win if exactly one competitor is cheaper (or, if all are dearer, we'd be lowest and lose)
             wins = (lowest < bid) & (bid <= second)
