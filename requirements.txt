@@ -1,0 +1,9 @@
+streamlit
+pandas
+numpy
+lxml
+openpyxl
+plotly
+requests
+anthropic
+pdfplumber
