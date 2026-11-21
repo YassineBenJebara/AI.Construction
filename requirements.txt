@@ -7,3 +7,7 @@ plotly
 requests
 anthropic
 pdfplumber
+
+filelock
+
+matplotlib>=3.6
