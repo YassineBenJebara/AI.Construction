@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import pandas as pd
@@ -29,7 +30,7 @@ from core.triage import triage  # noqa: E402
 from core.ai_prices import classify_and_price, specialist_risks  # noqa: E402
 import plotly.graph_objects as go  # noqa: E402
 from plotly.subplots import make_subplots  # noqa: E402
-from app.bid_chart import bid_chart
+from app.bid_chart import bid_chart, paths_chart, profit_chart, tenders_chart
 from app.bidders import bidder_section
 from core.simulation import SimInput, open_risks_from, simulate  # noqa: E402
 from core.report import build_report  # noqa: E402
@@ -492,6 +493,26 @@ def bid_section(risks: dict, lv_value: float, boq, llm) -> None:
     st.subheader("What might each competitor bid?")
     st.caption("Dots show median simulated bids. The bars cover the middle 80% of submitted bids.")
     st.pyplot(bid_chart(res.bid_estimates, s["bid"]), width="stretch")
+    st.subheader("10,000 simulated tenders")
+    st.caption("Each bar counts simulated tenders by the competitor bid we had to beat. "
+               "Right of our bid (dark) we win, left of it (light) a competitor is cheaper.")
+    st.pyplot(tenders_chart(res.decisive_bid, res.best_bid, rule), width="stretch")
+    st.subheader("What we earn when we win")
+    st.caption("Profit in the tenders we win at the recommended markup. Red = we won, "
+               "but the job costs more than our bid: the winner's curse.")
+    st.pyplot(profit_chart(res.best_profit, res.best_wins), width="stretch")
+    st.subheader("How the job plays out in won tenders")
+    st.caption("Each line is one simulated won tender. It starts at the planned profit (bid minus cost estimate) "
+               "and ends at the profit that run really made, after estimating errors and open risks hit. "
+               "Red lines end below €0.")
+    planned = res.best_bid - cost
+    fan = st.empty()
+    if st.button("▶ Play simulation live"):
+        for k in list(range(10, 300, 15)) + [300]:
+            fan.pyplot(paths_chart(res.best_profit, res.best_wins, planned, shown=k), width="stretch")
+            time.sleep(0.08)
+    else:
+        fan.pyplot(paths_chart(res.best_profit, res.best_wins, planned), width="stretch")
     wins = round(s["win_prob"] * inp.runs)
     st.write(f"At €{s['bid']:,.0f}, we won {wins:,} of {inp.runs:,} simulated tenders. "
              f"Of the tested prices above or at our minimum markup, this one gave the highest "
