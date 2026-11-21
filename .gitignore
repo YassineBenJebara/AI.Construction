@@ -8,3 +8,6 @@ venv/
 # never commit real client LVs or prices
 data/private/
 data/cache/
+
+data/competitors.json
+data/competitors.json.lock

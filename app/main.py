@@ -27,6 +27,8 @@ from core.rules_round3 import DEFAULT_OWN_TRADES, ai_unit_prices, find_missing, 
 from core.triage import triage  # noqa: E402
 import plotly.graph_objects as go  # noqa: E402
 from plotly.subplots import make_subplots  # noqa: E402
+from app.bid_chart import bid_chart
+from app.bidders import bidder_section
 from core.simulation import SimInput, open_risks_from, simulate  # noqa: E402
 from core.report import build_report  # noqa: E402
 
@@ -320,7 +322,7 @@ def main() -> None:
             st.caption(f"AI calls: {stats[0]} new, {stats[1]} from cache · tokens in/out: {stats[2]:,}/{stats[3]:,}")
 
     exposure_chart(risks)
-    bid_section(risks, tri["total_value"])
+    bid_section(risks, tri["total_value"], boq, LLM(provider=provider, api_key=api_key or None))
 
     # ---- Risk report
     st.divider()
@@ -333,7 +335,7 @@ def main() -> None:
                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 
-def bid_section(risks: dict, lv_value: float) -> None:
+def bid_section(risks: dict, lv_value: float, boq, llm) -> None:
     """Monte Carlo: chance of winning and expected profit per markup, with what-if sliders."""
     st.divider()
     st.subheader("Bid decision · chance of winning vs markup")
@@ -365,7 +367,8 @@ def bid_section(risks: dict, lv_value: float) -> None:
     material = st.slider("What-if: material / price level change after bidding", -0.10, 0.30, 0.0, 0.01,
                          format="%.2f", help="Applied to the material share (40%) of the true cost")
 
-    inp = SimInput(cost_estimate=cost, n_competitors=n_comp, competitor_markup_mean=comp_markup,
+    bidders = bidder_section(boq, lv_value, llm, n_comp, comp_markup)
+    inp = SimInput(bidders=bidders, cost_estimate=cost, n_competitors=n_comp, competitor_markup_mean=comp_markup,
                    estimating_error_sd=spread, min_margin=min_margin, award_rule=rule,
                    priced_in_eur=priced_in, open_risks=open_list, material_change=material)
     res = simulate(inp)
@@ -374,11 +377,26 @@ def bid_section(risks: dict, lv_value: float) -> None:
     st.success(f"**Recommended bid: €{s['bid']:,.0f}** (markup {s['markup']:+.1%}) · "
                f"win chance {s['win_prob']:.0%} · expected profit €{s['expected_profit']:,.0f} · "
                f"profit if you win €{s['profit_if_win']:,.0f}")
+    st.subheader("What might each competitor bid?")
+    st.caption("Dots show median simulated bids. The bars cover the middle 80% of submitted bids.")
+    st.pyplot(bid_chart(res.bid_estimates, s["bid"]), width="stretch")
+    wins = round(s["win_prob"] * inp.runs)
+    st.write(f"At €{s['bid']:,.0f}, we won {wins:,} of {inp.runs:,} simulated tenders. "
+             f"Of the tested prices above or at our minimum markup, this one gave the highest "
+             f"average profit (€{s['expected_profit']:,.0f} per tender).")
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Risks priced in", f"€{priced_in:,.0f}")
     m2.metric("Open risks in simulation", len(open_list))
     m3.metric("Wins that lose money", f"{s['loss_if_win_prob']:.0%}", help="Winner's curse at this markup")
     m4.metric("Near misses (lose by < 1%)", f"{s['near_miss_prob']:.0%}")
+
+    if res.loss_shares:
+        st.markdown("**Who wins when we lose at the recommended markup?**")
+        if s["win_prob"] == 1:
+            st.caption("We won every simulated tender.")
+        else:
+            for label, share in sorted(res.loss_shares.items(), key=lambda item: -item[1]):
+                st.text(f"{label}: {share:.1%} of lost runs")
 
     x = res.markups * 100
     fig = make_subplots(specs=[[{"secondary_y": True}]])

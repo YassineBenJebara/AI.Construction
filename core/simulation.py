@@ -35,6 +35,15 @@ class SimInput:
     material_share: float = 0.4              # share of cost that is material
     runs: int = 10_000
     seed: int = 42
+    bidders: list[tuple[str, float, float, float, float]] = field(default_factory=list)
+    # name, mean markup, markup SD, participation probability, relative market price gap
+
+
+@dataclass
+class BidEstimate:
+    name: str
+    submissions: int
+    percentiles: tuple[float, float, float] | None
 
 
 @dataclass
@@ -47,6 +56,9 @@ class SimResult:
     near_miss_prob: np.ndarray               # lose by less than 1 %
     clear_loss_prob: np.ndarray              # lose by more than 1 %
     best_index: int
+    loss_shares: dict[str, float] = field(default_factory=dict)
+
+    bid_estimates: list[BidEstimate] = field(default_factory=list)
 
     @property
     def best_markup(self) -> float:
@@ -103,11 +115,23 @@ def simulate(inp: SimInput, markups: np.ndarray | None = None) -> SimResult:
 
     # Competitors bid on the same job, each with their own estimating error and markup
     k = max(inp.n_competitors, 1)
+    if len(inp.bidders) > k:
+        raise ValueError("Selected bidders exceed the competitor count.")
     comp_err = rng.normal(0, inp.estimating_error_sd, (n, k))
-    comp_markup = rng.normal(inp.competitor_markup_mean, inp.competitor_markup_sd, (n, k))
+    mean, sd = inp.competitor_markup_mean, inp.competitor_markup_sd
+    if inp.bidders:
+        remaining = k - len(inp.bidders)
+        mean = [b[1] for b in inp.bidders] + [mean] * remaining
+        sd = [b[2] for b in inp.bidders] + [sd] * remaining
+    comp_markup = rng.normal(mean, sd, (n, k))
     # competitors price the risks they see too: on average the expected open-risk cost
     expected_risk = sum(p * cost for p, cost in inp.open_risks) + inp.priced_in_eur
     comp_bids = (c * (1 + comp_err) + expected_risk) * (1 + comp_markup)
+    if inp.bidders:
+        comp_bids *= 1 + np.array([b[4] for b in inp.bidders] + [0.] * remaining)
+        probability = np.array([b[3] for b in inp.bidders] + [1.] * remaining)
+        if np.any(probability < 1):
+            comp_bids[rng.random((n, k)) >= probability] = np.inf
     comp_sorted = np.sort(comp_bids, axis=1)
     lowest = comp_sorted[:, 0]
     second = comp_sorted[:, 1] if k > 1 else np.full(n, np.inf)
@@ -135,8 +159,34 @@ def simulate(inp: SimInput, markups: np.ndarray | None = None) -> SimResult:
     exp_profit = np.array(exp_profit)
     allowed = markups >= inp.min_margin
     best = int(np.argmax(np.where(allowed, exp_profit, -np.inf)))
+    shares = {}
+    if inp.bidders:
+        bid = c * (1 + markups[best]) + inp.priced_in_eur
+        # Stable tie ordering reflects the comparisons in the win calculation.
+        order = np.argsort(comp_bids, axis=1, kind="stable")
+        if inp.award_rule == "second_lowest":
+            won = (lowest < bid) & (bid <= second)
+            winner = np.where(bid <= lowest, order[:, 0], order[:, min(1, k-1)])
+            no_award = ~np.isfinite(lowest)
+        else:
+            won = bid < lowest
+            winner = order[:, 0]
+            no_award = np.zeros(n, dtype=bool)
+        lost = ~won
+        denominator = max(1, lost.sum())
+        for j in range(k):
+            label = inp.bidders[j][0] if j < len(inp.bidders) else "Other generic bidders (combined)"
+            shares[label] = shares.get(label, 0.) + float((lost & ~no_award & (winner == j)).sum() / denominator)
+        if no_award.any():
+            shares["No award (only our bid)"] = float(no_award.sum() / denominator)
+    estimates = []
+    for j, prices in enumerate(comp_bids.T):
+        submitted = prices[np.isfinite(prices)]
+        name = inp.bidders[j][0] if j < len(inp.bidders) else f"Generic bidder {j - len(inp.bidders) + 1}"
+        bounds = tuple(np.percentile(submitted, [10, 50, 90])) if submitted.size else None
+        estimates.append(BidEstimate(name, submitted.size, bounds))
     return SimResult(markups, np.array(win_p), exp_profit, np.array(prof_win), np.array(loss_win),
-                     np.array(near), np.array(clear), best)
+                     np.array(near), np.array(clear), best, shares, estimates)
 
 
 if __name__ == "__main__":
